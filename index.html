@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>局域网/异地双人抢答 (P2P版)</title>
+    <!-- 引入 PeerJS 库 -->
+    <script src="https://unpkg.com/peerjs@1.5.2/dist/peerjs.min.js"></script>
+    <style>
+        body { font-family: system-ui, -apple-system, sans-serif; text-align: center; padding: 20px; background: #f4f7f6; }
+        .hidden { display: none; }
+        .btn { padding: 12px 24px; font-size: 16px; margin: 10px; cursor: pointer; border: none; border-radius: 8px; color: white; background: #4a90e2; }
+        .btn:disabled { background: #ccc; }
+        .btn-red { background: #ff6b6b; }
+        .btn-blue { background: #48dbfb; }
+        .option { border: 2px solid #ddd; padding: 15px; margin: 10px 0; border-radius: 10px; cursor: pointer; background: white; text-align: left; }
+        .option.selected { border-color: #4a90e2; background: #eef5ff; }
+        .option.correct { border-color: #2ecc71; background: #eafaf1; }
+        .status { margin: 15px 0; font-weight: bold; color: #666; }
+        input { padding: 10px; font-size: 16px; width: 150px; text-align: center; border-radius: 5px; border: 1px solid #ccc; }
+    </style>
+</head>
+<body>
+
+    <!-- 1. 连接界面 -->
+    <div id="connect-screen">
+        <h2>双人抢答对战</h2>
+        <p>请选择你的角色：</p>
+        <button class="btn btn-red" onclick="createRoom()">创建房间 (红队)</button>
+        <hr>
+        <p>或输入房间号加入：</p>
+        <input type="text" id="room-id" placeholder="输入6位房间号" maxlength="6">
+        <button class="btn btn-blue" onclick="joinRoom()">加入房间 (蓝队)</button>
+        <p id="conn-status" class="status"></p>
+    </div>
+
+    <!-- 2. 等待界面 -->
+    <div id="waiting-screen" class="hidden">
+        <h2 id="room-info"></h2>
+        <p>等待对方准备...</p>
+        <button id="ready-btn" class="btn" style="background:#2ecc71;" onclick="setReady()">我已准备</button>
+    </div>
+
+    <!-- 3. 倒计时界面 -->
+    <div id="countdown-screen" class="hidden">
+        <h1 id="countdown-num">3</h1>
+    </div>
+
+    <!-- 4. 答题界面 -->
+    <div id="game-screen" class="hidden">
+        <h2 id="question-text" style="font-size: 1.2em;"></h2>
+        <div id="options-container"></div>
+        <p id="opponent-status" class="status">对方未选择</p>
+        <button id="confirm-btn" class="btn" onclick="confirmAnswer()">确认答案</button>
+    </div>
+
+    <script>
+        let peer, conn;
+        let myTeam = null;
+        let myAnswer = [];
+        let scores = { red: 0, blue: 0 };
+        let isReady = false;
+        let opponentReady = false;
+
+        // 题库 (精简版用于测试，可替换为完整题库)
+        const questions = [
+            { q: "人工智能的英文缩写是什么？", options: ["A. AI", "B. IT", "C. VR", "D. AR"], answer: ["A"], score: 2 },
+            { q: "以下哪些属于人工智能核心领域？（多选）", options: ["A. 机器学习", "B. 自然语言处理", "C. 计算机视觉", "D. 数据库"], answer: ["A","B","C"], score: 3 }
+        ];
+        let currentQ = 0;
+
+        // 初始化 Peer
+        function initPeer(id) {
+            peer = new Peer(id);
+            
+            peer.on('open', (id) => {
+                if (myTeam === 'red') {
+                    document.getElementById('room-info').innerText = `你的房间号是：${id} (请告诉对方)`;
+                    document.getElementById('waiting-screen').classList.remove('hidden');
+                }
+            });
+
+            peer.on('connection', (connection) => {
+                conn = connection;
+                setupConnection();
+            });
+
+            peer.on('error', (err) => {
+                document.getElementById('conn-status').innerText = "连接出错: " + err.type;
+            });
+        }
+
+        // 创建房间 (红队)
+        function createRoom() {
+            myTeam = 'red';
+            const roomId = Math.random().toString(36).substring(2, 8).toUpperCase();
+            initPeer(roomId);
+            document.getElementById('connect-screen').classList.add('hidden');
+        }
+
+        // 加入房间 (蓝队)
+        function joinRoom() {
+            const roomId = document.getElementById('room-id').value.toUpperCase();
+            if (roomId.length !== 6) return alert("请输入正确的6位房间号");
+            
+            myTeam = 'blue';
+            peer = new Peer();
+            peer.on('open', () => {
+                conn = peer.connect(roomId);
+                setupConnection();
+                document.getElementById('connect-screen').classList.add('hidden');
+                document.getElementById('waiting-screen').classList.remove('hidden');
+                document.getElementById('room-info').innerText = "已连接至房间：" + roomId;
+            });
+        }
+
+        // 设置数据连接监听
+        function setupConnection() {
+            conn.on('open', () => {
+                document.getElementById('conn-status').innerText = "连接成功！";
+            });
+
+            conn.on('data', (data) => {
+                handleData(data);
+            });
+        }
+
+        // 处理接收到的数据
+        function handleData(data) {
+            if (data.type === 'ready') {
+                opponentReady = true;
+                checkBothReady();
+            } else if (data.type === 'startCountdown') {
+                startCountdown();
+            } else if (data.type === 'opponentSelected') {
+                document.getElementById('opponent-status').innerText = "对方已选择答案";
+                document.getElementById('opponent-status').style.color = "green";
+            } else if (data.type === 'revealAnswers') {
+                showResults(data);
+            }
+        }
+
+        function setReady() {
+            isReady = true;
+            document.getElementById('ready-btn').disabled = true;
+            document.getElementById('ready-btn').innerText = "等待对方...";
+            conn.send({ type: 'ready' });
+            checkBothReady();
+        }
+
+        function checkBothReady() {
+            if (isReady && opponentReady) {
+                // 由红队（创建者）触发倒计时
+                if (myTeam === 'red') {
+                    conn.send({ type: 'startCountdown' });
+                    startCountdown();
+                }
+            }
+        }
+
+        function startCountdown() {
+            document.getElementById('waiting-screen').classList.add('hidden');
+            document.getElementById('countdown-screen').classList.remove('hidden');
+            let count = 3;
+            document.getElementById('countdown-num').innerText = count;
+            
+            const interval = setInterval(() => {
+                count--;
+                if (count > 0) {
+                    document.getElementById('countdown-num').innerText = count;
+                } else {
+                    clearInterval(interval);
+                    document.getElementById('countdown-screen').classList.add('hidden');
+                    document.getElementById('game-screen').classList.remove('hidden');
+                    loadQuestion();
+                }
+            }, 1000);
+        }
+
+        function loadQuestion() {
+            if (currentQ >= questions.length) return endGame();
+            const q = questions[currentQ];
+            document.getElementById('question-text').innerText = `第 ${currentQ + 1} 题 (本题${q.score}分): ${q.q}`;
+            const container = document.getElementById('options-container');
+            container.innerHTML = '';
+            myAnswer = [];
+            document.getElementById('opponent-status').innerText = "对方未选择";
+            document.getElementById('opponent-status').style.color = "#666";
+            document.getElementById('confirm-btn').disabled = false;
+
+            q.options.forEach(opt => {
+                const div = document.createElement('div');
+                div.className = 'option';
+                div.innerText = opt;
+                div.onclick = () => selectOption(div, opt.split('.')[0]);
+                container.appendChild(div);
+            });
+        }
+
+        function selectOption(element, letter) {
+            const q = questions[currentQ];
+            if (q.answer.length === 1) { 
+                document.querySelectorAll('.option').forEach(el => el.classList.remove('selected'));
+                element.classList.add('selected');
+                myAnswer = [letter];
+            } else { 
+                element.classList.toggle('selected');
+                if (myAnswer.includes(letter)) myAnswer = myAnswer.filter(o => o !== letter);
+                else myAnswer.push(letter);
+            }
+            conn.send({ type: 'opponentSelected' }); // 仅通知状态，不透露答案
+        }
+
+        function confirmAnswer() {
+            if (myAnswer.length === 0) return alert("请先选择答案");
+            document.getElementById('confirm-btn').disabled = true;
+            document.querySelectorAll('.option').forEach(el => el.onclick = null);
+            
+            // 发送自己的答案给对方
+            conn.send({ type: 'myFinalAnswer', answer: myAnswer });
+            
+            // 如果是红队，需要等待蓝队答案；如果是蓝队，发送后直接合并展示
+            // 这里简化处理：双方都发送答案，收到对方答案后展示
+        }
+
+        // 监听对方最终答案以触发结算
+        conn && conn.on('data', (data) => {
+            if (data.type === 'myFinalAnswer') {
+                const oppAns = data.answer;
+                const myAns = myAnswer;
+                const q = questions[currentQ];
+                
+                const isMyCorrect = JSON.stringify(myAns.sort()) === JSON.stringify(q.answer.sort());
+                const isOppCorrect = JSON.stringify(oppAns.sort()) === JSON.stringify(q.answer.sort());
+
+                if (isMyCorrect) scores[myTeam] += q.score;
+                if (isOppCorrect) scores[myTeam === 'red' ? 'blue' : 'red'] += q.score;
+
+                document.querySelectorAll('.option').forEach(el => {
+                    if (q.answer.includes(el.innerText.split('.')[0])) el.classList.add('correct');
+                });
+
+                alert(`本轮结果！\n你的答案: ${myAns.join(',')} ${isMyCorrect ? '✅' : '❌'}\n对方答案: ${oppAns.join(',')} ${isOppCorrect ? '✅' : '❌'}\n\n比分 -> 红:${scores.red} 蓝:${scores.blue}`);
+                
+                currentQ++;
+                setTimeout(loadQuestion, 1500);
+            }
+        });
+
+        function endGame() {
+            let winner = scores.red > scores.blue ? "红队" : (scores.blue > scores.red ? "蓝队" : "平局");
+            alert(`🎉 游戏结束！\n最终比分 -> 红队:${scores.red} | 蓝队:${scores.blue}\n获胜者：${winner}`);
+            location.reload();
+        }
+    </script>
+</body>
+</html>
